@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 // Other libraries' .h files.
 #include <gtest/gtest.h>
 // Your project's .h files.
@@ -87,6 +88,82 @@ TEST_F(WriterTest, EmitValueChangeWideXZ) {
 	EXPECT_EQ(getPackedValueBuffer(writer), expected);
 	writer.close();
 
+	std::remove(path.c_str());
+}
+
+TEST_F(WriterTest, FlushedHeaderIsCurrentBeforeClose) {
+	const std::string path = ::testing::TempDir() + "libfstwriter_flushed_header_test.fst";
+	Writer writer(path);
+	EXPECT_NE(writer.getHeader().m_date[0], '\0');
+	writer.setTimecale(-12);
+	writer.setWriter("checkpoint test");
+	writer.setTimezero(-42);
+	const string date{"Fri Dec 13 01:21:40 2024\n"};
+	writer.setDate(date);
+	writer.setScope(Hierarchy::ScopeType::VCD_MODULE, "top", "");
+	const Handle handle =
+		writer.createVar(Hierarchy::VarType::VCD_WIRE, Hierarchy::VarDirection::INPUT, 1, "clk", 0);
+	writer.createVar(
+		Hierarchy::VarType::VCD_WIRE, Hierarchy::VarDirection::INPUT, 1, "alias", handle
+	);
+	writer.upscope();
+	writer.emitTimeChange(10);
+	writer.emitValueChange(handle, uint64_t(0));
+	writer.emitTimeChange(20);
+	writer.emitValueChange(handle, uint64_t(1));
+	writer.flushValueChangeData();
+	writer.emitTimeChange(30);
+	writer.emitValueChange(handle, uint64_t(0));
+	writer.flushValueChangeData();
+	writer.emitTimeChange(40);
+
+	// Read before close can repair the header or drain the output buffer.
+	ifstream input(path, ios::binary);
+	const string bytes{istreambuf_iterator<char>(input), istreambuf_iterator<char>()};
+	ASSERT_GE(bytes.size(), kSharedBlockHeaderSize + HeaderInfo::total_size);
+	const auto read_u64 = [&](size_t offset) {
+		uint64_t value = 0;
+		for (unsigned i = 0; i < 8; ++i) {
+			value = (value << 8) | static_cast<unsigned char>(bytes.at(offset + i));
+		}
+		return value;
+	};
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::start_time), 10u);
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::end_time), 30u);
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::num_scopes), 1u);
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::num_vars), 2u);
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::num_handles), 1u);
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::num_wave_data_blocks), 2u);
+	EXPECT_EQ(
+		static_cast<int8_t>(bytes[kSharedBlockHeaderSize + HeaderInfo::Offset::timescale]), -12
+	);
+	EXPECT_EQ(
+		bytes.substr(kSharedBlockHeaderSize + HeaderInfo::Offset::writer, 15), "checkpoint test"
+	);
+	EXPECT_EQ(bytes.substr(kSharedBlockHeaderSize + HeaderInfo::Offset::date, date.size()), date);
+	EXPECT_EQ(read_u64(kSharedBlockHeaderSize + HeaderInfo::Offset::timezero), uint64_t(-42));
+
+	vector<BlockType> blocks;
+	for (size_t offset = 0; offset < bytes.size();) {
+		ASSERT_LE(offset + kSharedBlockHeaderSize, bytes.size());
+		blocks.push_back(static_cast<BlockType>(bytes[offset]));
+		const uint64_t length = read_u64(offset + 1);
+		ASSERT_GE(length, 8u);
+		ASSERT_LE(length, bytes.size() - offset - 1);
+		offset += length + 1;
+	}
+	EXPECT_EQ(
+		blocks,
+		(vector<BlockType>{
+			BlockType::HEADER,
+			BlockType::GEOMETRY,
+			BlockType::HIERARCHY_LZ4_COMPRESSED,
+			BlockType::WAVE_DATA_VERSION3,
+			BlockType::WAVE_DATA_VERSION3
+		})
+	);
+	input.close();
+	writer.close();
 	std::remove(path.c_str());
 }
 
